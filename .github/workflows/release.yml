@@ -2,6 +2,9 @@ name: Build and publish NightVault
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -11,9 +14,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: nightvault-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -23,19 +31,38 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
 
-      - name: Verify release version before install
+      - name: Read package metadata
+        id: metadata
         shell: pwsh
         run: |
-          node -e "const p=require('./package.json'); console.log('package version:', p.version); if(p.version !== '1.4.7'){ throw new Error('package.json version must be 1.4.7 before release build'); }"
+          $version = node -p "require('./package.json').version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "NightVault package version: $version"
+
+      - name: Verify release metadata
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            node scripts/release-integrity.js --tag "${{ github.ref_name }}"
+          } else {
+            node scripts/release-integrity.js
+          }
 
       - name: Install dependencies
         run: npm install
 
-      - name: Verify project
+      - name: Run project doctor
+        run: npm run doctor
+
+      - name: Verify project syntax
         run: npm run check
 
-      - name: Build Windows installer
+      - name: Run server tests
+        run: npm test
+
+      - name: Build Windows installer and portable package
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --win nsis portable --publish never
@@ -46,7 +73,8 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: NightVault ${{ github.ref_name }}
-          body: Release NightVault ${{ github.ref_name }}
+          body_path: release-history/read_version${{ steps.metadata.outputs.version }}RELEASE.md
+          fail_on_unmatched_files: true
           files: |
             dist/*.exe
             dist/*.yml
@@ -57,8 +85,9 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NightVault-Windows-${{ github.ref_name }}
+          name: NightVault-Windows-${{ steps.metadata.outputs.version }}
           if-no-files-found: error
+          retention-days: 14
           path: |
             dist/*.exe
             dist/*.yml
